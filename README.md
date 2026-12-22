@@ -1,4 +1,5 @@
 # Pembaca Resi QRIS
+by NguyenHunter
 
 Isi ID, paste (Ctrl+V) screenshot resi QRIS, lalu hasilnya jadi teks siap salin:
 
