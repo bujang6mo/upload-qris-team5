@@ -1,11 +1,15 @@
-// Vercel Serverless Function: membaca screenshot resi QRIS lewat Claude Vision.
+// Vercel Serverless Function: membaca screenshot resi QRIS lewat AI vision.
+// Mendukung Google Gemini (ada tier gratis) dan Anthropic Claude.
 // Tidak ada database dan tidak ada penyimpanan: gambar hanya lewat di memori
 // selama request berjalan, lalu dibuang.
 
 const crypto = require('crypto');
 
-const API_URL = 'https://api.anthropic.com/v1/messages';
-const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
+const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+// Jika model ini tidak ditemukan, ganti lewat Environment Variable GEMINI_MODEL
+// (lihat nama model terbaru di https://ai.google.dev/gemini-api/docs/models).
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 const ALLOWED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_BASE64_LENGTH = 4 * 1024 * 1024; // batas body Vercel sekitar 4,5 MB
 
@@ -48,6 +52,101 @@ Nomor yang terpotong ke baris kedua harus disambung tanpa spasi.
 Jika suatu field tidak terbaca, isi "" (untuk nominal isi 0). Jangan menebak.
 Jika gambar BUKAN bukti transaksi, balas {"error":"bukan bukti transaksi"}`;
 
+/* ---------- Penyedia AI ---------- */
+
+class UpstreamError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function askAnthropic(image, mediaType) {
+  let r;
+  try {
+    r = await fetch(ANTHROPIC_URL, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': process.env.ANTHROPIC_API_KEY,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: ANTHROPIC_MODEL,
+        max_tokens: 600,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: mediaType, data: image } },
+              { type: 'text', text: PROMPT },
+            ],
+          },
+        ],
+      }),
+    });
+  } catch (err) {
+    throw new UpstreamError(502, 'Tidak bisa menghubungi layanan AI.');
+  }
+  if (!r.ok) {
+    console.error('Anthropic API status', r.status); // tanpa isi gambar
+    throw new UpstreamError(502, `Gagal membaca gambar (error AI ${r.status}).`);
+  }
+  const out = await r.json();
+  return (out.content || [])
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text)
+    .join('');
+}
+
+async function askGemini(image, mediaType) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent`;
+  let r;
+  try {
+    r = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-goog-api-key': process.env.GEMINI_API_KEY,
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { inline_data: { mime_type: mediaType, data: image } },
+              { text: PROMPT },
+            ],
+          },
+        ],
+        generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+      }),
+    });
+  } catch (err) {
+    throw new UpstreamError(502, 'Tidak bisa menghubungi layanan AI.');
+  }
+  if (!r.ok) {
+    console.error('Gemini API status', r.status); // tanpa isi gambar
+    if (r.status === 429) {
+      throw new UpstreamError(429, 'Batas pemakaian gratis Gemini tercapai. Tunggu beberapa saat lalu coba lagi.');
+    }
+    if (r.status === 404) {
+      throw new UpstreamError(502, `Model Gemini "${GEMINI_MODEL}" tidak ditemukan. Ganti GEMINI_MODEL di Environment Variables Vercel.`);
+    }
+    if (r.status === 400 || r.status === 401 || r.status === 403) {
+      throw new UpstreamError(502, `Permintaan ke Gemini ditolak (${r.status}). Periksa GEMINI_API_KEY dan GEMINI_MODEL.`);
+    }
+    throw new UpstreamError(502, `Gagal membaca gambar (error AI ${r.status}).`);
+  }
+  const out = await r.json();
+  const parts = (out.candidates && out.candidates[0] && out.candidates[0].content && out.candidates[0].content.parts) || [];
+  return parts
+    .filter((p) => typeof p.text === 'string' && !p.thought)
+    .map((p) => p.text)
+    .join('');
+}
+
+/* ---------- Pembantu ---------- */
+
 function safeEqual(a, b) {
   const ha = crypto.createHash('sha256').update(String(a)).digest();
   const hb = crypto.createHash('sha256').update(String(b)).digest();
@@ -78,13 +177,21 @@ function formatWaktu(tanggal, jam) {
   return `${d[3]} ${MONTHS[month - 1]} ${d[1]}, ${t[1].padStart(2, '0')}:${t[2]}`;
 }
 
+/* ---------- Handler ---------- */
+
 module.exports = async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
 
-  const { ADMIN_PASSWORD, ANTHROPIC_API_KEY, EXPECTED_MERCHANT } = process.env;
-  if (!ADMIN_PASSWORD || !ANTHROPIC_API_KEY) {
+  const { ADMIN_PASSWORD, ANTHROPIC_API_KEY, GEMINI_API_KEY, AI_PROVIDER, EXPECTED_MERCHANT } = process.env;
+
+  // Pilih penyedia: AI_PROVIDER ("gemini" / "anthropic"), atau otomatis sesuai key yang terisi.
+  const provider = clean(AI_PROVIDER || (GEMINI_API_KEY ? 'gemini' : 'anthropic')).toLowerCase();
+  const keyName = provider === 'gemini' ? 'GEMINI_API_KEY' : 'ANTHROPIC_API_KEY';
+  const hasKey = provider === 'gemini' ? GEMINI_API_KEY : ANTHROPIC_API_KEY;
+
+  if (!ADMIN_PASSWORD || !hasKey) {
     return res.status(500).json({
-      error: 'Server belum dikonfigurasi: isi ADMIN_PASSWORD dan ANTHROPIC_API_KEY di Environment Variables Vercel.',
+      error: `Server belum dikonfigurasi: isi ADMIN_PASSWORD dan ${keyName} di Environment Variables Vercel.`,
     });
   }
 
@@ -108,43 +215,14 @@ module.exports = async function handler(req, res) {
     return res.status(413).json({ error: 'Gambar terlalu besar.' });
   }
 
-  let apiRes;
+  let text;
   try {
-    apiRes = await fetch(API_URL, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        max_tokens: 600,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              { type: 'image', source: { type: 'base64', media_type: mediaType, data: image } },
-              { type: 'text', text: PROMPT },
-            ],
-          },
-        ],
-      }),
-    });
+    text = provider === 'gemini' ? await askGemini(image, mediaType) : await askAnthropic(image, mediaType);
   } catch (err) {
-    return res.status(502).json({ error: 'Tidak bisa menghubungi layanan AI.' });
+    if (err instanceof UpstreamError) return res.status(err.status).json({ error: err.message });
+    console.error('Kesalahan tak terduga', err && err.message);
+    return res.status(502).json({ error: 'Terjadi kesalahan saat membaca gambar.' });
   }
-
-  if (!apiRes.ok) {
-    console.error('Anthropic API status', apiRes.status); // tanpa isi gambar
-    return res.status(502).json({ error: `Gagal membaca gambar (error AI ${apiRes.status}).` });
-  }
-
-  const out = await apiRes.json();
-  const text = (out.content || [])
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text)
-    .join('');
 
   const match = text.match(/\{[\s\S]*\}/);
   let parsed;
