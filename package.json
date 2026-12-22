@@ -1,0 +1,7 @@
+{
+  "name": "receipt-reader",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Baca screenshot resi QRIS menjadi teks (tanpa database)",
+  "engines": { "node": ">=18" }
+}

@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Pembaca Resi QRIS</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #fff; --text: #1c1f23; --muted: #6b7280;
+    --line: #d9dce1; --accent: #2563eb; --ok: #15803d; --warn: #b45309; --err: #b91c1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a; --card: #1e2126; --text: #eceef1; --muted: #9aa1ab;
+      --line: #343941; --accent: #5b8def; --ok: #4ade80; --warn: #fbbf24; --err: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  label { display: block; font-weight: 600; margin-bottom: 6px; }
+  input[type=text], input[type=password] {
+    width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px;
+    background: transparent; color: inherit; font: inherit;
+  }
+  input:focus, #drop:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button {
+    padding: 9px 16px; border: 0; border-radius: 8px; background: var(--accent); color: #fff;
+    font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button.secondary { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  #drop {
+    border: 2px dashed var(--line); border-radius: 10px; padding: 28px 12px; text-align: center;
+    color: var(--muted); cursor: pointer; margin-top: 4px;
+  }
+  #drop.over { border-color: var(--accent); color: var(--accent); }
+  #preview { display: none; max-width: 100%; max-height: 260px; margin: 12px auto 0; border-radius: 8px; border: 1px solid var(--line); }
+  #status { min-height: 22px; margin: 10px 0 0; font-size: 14px; }
+  #status.info { color: var(--muted); } #status.err { color: var(--err); }
+  pre#out {
+    margin: 0; padding: 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line);
+    white-space: pre-wrap; word-break: break-word; font: 14px/1.7 ui-monospace, Menlo, Consolas, monospace;
+  }
+  .warn { color: var(--warn); font-size: 14px; margin: 10px 0 0; padding-left: 18px; }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 8px 0 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Pembaca Resi QRIS</h1>
+
+  <!-- Login -->
+  <form id="login" class="card" autocomplete="off">
+    <label for="pw">Password admin</label>
+    <input type="password" id="pw" required>
+    <div class="row"><button type="submit">Masuk</button></div>
+    <p id="loginErr" class="hint" style="color:var(--err)"></p>
+  </form>
+
+  <!-- Aplikasi -->
+  <div id="app" hidden>
+    <div class="card">
+      <label for="orderId">ID</label>
+      <input type="text" id="orderId" placeholder="Isi ID order / pelanggan" autocomplete="off">
+
+      <label style="margin-top:14px">Bukti transfer</label>
+      <div id="drop" tabindex="0">
+        Tekan <b>Ctrl+V</b> untuk paste gambar<br>
+        <small>atau seret gambar ke sini / klik untuk pilih file</small>
+      </div>
+      <input type="file" id="file" accept="image/*" hidden>
+      <img id="preview" alt="Pratinjau resi">
+      <p id="status" class="info"></p>
+    </div>
+
+    <div class="card" id="resultCard" hidden>
+      <pre id="out"></pre>
+      <ul id="warnings" class="warn" hidden></ul>
+      <div class="row">
+        <button id="copy">Salin</button>
+        <button id="reset" class="secondary">Hapus &amp; ulangi</button>
+      </div>
+      <p class="hint">Tidak ada yang disimpan. Gambar dan hasil hilang saat halaman ditutup atau direset.</p>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let password = sessionStorage.getItem('rr_pw') || '';
+let result = null;
+let busy = false;
+
+/* ---------- API ---------- */
+async function api(method, body) {
+  const res = await fetch('/api/read-receipt', {
+    method,
+    headers: { 'x-admin-password': password, ...(body ? { 'content-type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  return { ok: res.ok, status: res.status, data };
+}
+
+/* ---------- Login ---------- */
+function showApp() { $('login').hidden = true; $('app').hidden = false; }
+function showLogin() { $('app').hidden = true; $('login').hidden = false; $('pw').focus(); }
+
+async function tryLogin(pwd) {
+  password = pwd;
+  const r = await api('GET');
+  if (r.ok) { sessionStorage.setItem('rr_pw', pwd); showApp(); return null; }
+  password = '';
+  sessionStorage.removeItem('rr_pw');
+  return r.data.error || 'Gagal masuk.';
+}
+
+$('login').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('loginErr').textContent = 'Memeriksa…';
+  $('loginErr').textContent = (await tryLogin($('pw').value)) || '';
+});
+
+if (password) tryLogin(password).then((err) => { if (err) showLogin(); });
+
+/* ---------- Gambar ---------- */
+// Perkecil gambar supaya request kecil dan cepat (resi tetap terbaca jelas).
+async function shrink(file) {
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * scale);
+  c.height = Math.round(bmp.height * scale);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(bmp, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.9);
+}
+
+function setStatus(msg, kind) {
+  const s = $('status');
+  s.textContent = msg;
+  s.className = kind || 'info';
+}
+
+async function handleImage(file) {
+  if (busy || !file) return;
+  busy = true;
+  result = null;
+  $('resultCard').hidden = true;
+  setStatus('Membaca gambar…', 'info');
+  try {
+    const dataUrl = await shrink(file);
+    $('preview').src = dataUrl;
+    $('preview').style.display = 'block';
+    const r = await api('POST', { image: dataUrl.split(',')[1], mediaType: 'image/jpeg' });
+    if (r.status === 401) { sessionStorage.removeItem('rr_pw'); showLogin(); return; }
+    if (!r.ok) throw new Error(r.data.error || 'Gagal membaca gambar.');
+    result = r.data;
+    setStatus('Selesai.', 'info');
+    render();
+  } catch (err) {
+    setStatus(err.message || 'Terjadi kesalahan.', 'err');
+  } finally {
+    busy = false;
+  }
+}
+
+/* ---------- Hasil ---------- */
+function buildText() {
+  if (!result) return '';
+  const nominal = result.nominal ? Number(result.nominal).toLocaleString('en-US') : '';
+  const waktu = (result.waktu || '').replace(/\s*,\s*/, ' , ');
+  return [
+    'ID : ' + $('orderId').value.trim(),
+    'Nama Merchant : ' + result.merchant,
+    'Nama Acquirer : ' + result.acquirer,
+    'Nominal : ' + nominal,
+    'SN / Noref : ' + result.sn_noref,
+    'Terminal ID : ' + result.terminal_id,
+    'Waktu Transaksi : ' + waktu,
+  ].join('\n');
+}
+
+function render() {
+  if (!result) return;
+  $('out').textContent = buildText();
+  const list = $('warnings');
+  list.innerHTML = '';
+  (result.warnings || []).forEach((w) => {
+    const li = document.createElement('li');
+    li.textContent = w;
+    list.appendChild(li);
+  });
+  list.hidden = !(result.warnings || []).length;
+  $('resultCard').hidden = false;
+}
+
+// ID boleh diisi sebelum atau sesudah paste.
+$('orderId').addEventListener('input', render);
+
+$('copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(buildText());
+    $('copy').textContent = 'Tersalin ✓';
+  } catch (e) {
+    $('copy').textContent = 'Gagal menyalin';
+  }
+  setTimeout(() => { $('copy').textContent = 'Salin'; }, 1500);
+});
+
+$('reset').addEventListener('click', () => {
+  result = null;
+  $('orderId').value = '';
+  $('preview').removeAttribute('src');
+  $('preview').style.display = 'none';
+  $('resultCard').hidden = true;
+  setStatus('', 'info');
+  $('orderId').focus();
+});
+
+/* ---------- Input gambar: paste, drag-drop, pilih file ---------- */
+document.addEventListener('paste', (e) => {
+  if ($('app').hidden) return;
+  const file = [...(e.clipboardData ? e.clipboardData.files : [])].find((f) => f.type.startsWith('image/'));
+  if (file) { e.preventDefault(); handleImage(file); }
+});
+
+const drop = $('drop');
+drop.addEventListener('click', () => $('file').click());
+drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') $('file').click(); });
+$('file').addEventListener('change', (e) => { handleImage(e.target.files[0]); e.target.value = ''; });
+['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', (e) => {
+  const file = [...e.dataTransfer.files].find((f) => f.type.startsWith('image/'));
+  if (file) handleImage(file);
+});
+</script>
+</body>
+</html>
