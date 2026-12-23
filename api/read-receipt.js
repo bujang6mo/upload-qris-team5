@@ -1,24 +1,30 @@
 // Vercel Serverless Function: membaca screenshot resi QRIS lewat AI vision.
 // Mendukung Google Gemini (ada tier gratis) dan Anthropic Claude.
+// Mode Gemini membaca resi DUA KALI secara paralel dengan model berbeda lalu
+// mencocokkan hasilnya. Jika ada selisih, muncul peringatan agar dicek manual.
 // Tidak ada database dan tidak ada penyimpanan: gambar hanya lewat di memori
 // selama request berjalan, lalu dibuang.
- 
+
 const crypto = require('crypto');
- 
+
 const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
 // Jika model ini tidak ditemukan, ganti lewat Environment Variable GEMINI_MODEL
 // (lihat nama model terbaru di https://ai.google.dev/gemini-api/docs/models).
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-// Model cadangan (dicoba berurutan jika model utama sibuk / kena batas / tidak ditemukan).
+// Model cadangan sekaligus model pembanding untuk pembacaan kedua.
 const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3.5-flash-lite')
   .split(',')
   .map((m) => m.trim())
   .filter(Boolean);
+// Tingkat "berpikir" Gemini 3: 'minimal' (tercepat), 'low' (default), 'medium', atau 'off'.
+const GEMINI_THINKING = (process.env.GEMINI_THINKING || 'low').toLowerCase();
+// Isi GEMINI_VERIFY=off untuk mematikan pembacaan ganda (lebih hemat kuota, tanpa verifikasi silang).
+const GEMINI_VERIFY = (process.env.GEMINI_VERIFY || 'on').toLowerCase() !== 'off';
 const TOTAL_BUDGET_MS = 26000; // batas total di bawah maxDuration Vercel (30 detik)
 const ALLOWED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_BASE64_LENGTH = 4 * 1024 * 1024; // batas body Vercel sekitar 4,5 MB
- 
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 const LABELS = {
   merchant: 'Nama Merchant',
@@ -30,7 +36,7 @@ const LABELS = {
   jam: 'Waktu Transaksi',
   waktu: 'Waktu Transaksi',
 };
- 
+
 const PROMPT = `Ini adalah screenshot bukti transaksi QRIS dari aplikasi bank atau e-wallet Indonesia (SeaBank, BCA, GoPay, dan lainnya). Format tiap aplikasi berbeda.
 Ambil datanya dan balas HANYA dengan satu objek JSON (tanpa teks lain, tanpa code fence):
 {
@@ -43,7 +49,7 @@ Ambil datanya dan balas HANYA dengan satu objek JSON (tanpa teks lain, tanpa cod
   "jam": "HH:MM:SS atau HH:MM",
   "ragu": []
 }
- 
+
 Cara mengisi tiap field:
 - merchant: nama toko penerima, dari baris "Ke", "Pembayaran ke", atau "Merchant Name" (di GoPay juga judul di bagian atas). Tanpa nama kota atau lokasi.
 - acquirer: dari baris "Nama Acquirer", "Acquirer Name", atau "Pengakuisisi". Isi "" jika resi tidak punya baris tersebut.
@@ -52,14 +58,14 @@ Cara mengisi tiap field:
 - terminal_id: hanya dari baris "Terminal ID". Isi "" jika tidak ada.
 - tanggal dan jam: waktu transaksi di dalam resi. Ubah ke YYYY-MM-DD dan HH:MM:SS (atau HH:MM jika resi tanpa detik). Tanggal Indonesia ditulis hari/bulan/tahun (03/12/2026 berarti 3 Desember 2026). Singkatan bulan: Jan, Feb, Mar, Apr, Mei, Jun, Jul, Agu, Sep, Okt, Nov, Des. Jam "0:18" menjadi "00:18". Abaikan zona waktu seperti WIB. Jika tanggal dan jam ada di baris terpisah (GoPay), gabungkan keduanya.
 - ragu: daftar nama field (misalnya "sn_noref") yang karakternya kurang jelas karena gambar buram atau resolusi rendah. Isi [] jika semuanya jelas.
- 
+
 Abaikan: status bar HP (jam, baterai, sinyal; jam di status bar BUKAN waktu transaksi), nama dan rekening pengirim ("Dari", "Customer PAN"), banner promo, tombol, dan iklan.
 Nomor yang terpotong ke baris kedua harus disambung tanpa spasi.
 Jika suatu field tidak terbaca, isi "" (untuk nominal isi 0). Jangan menebak.
 Jika gambar BUKAN bukti transaksi, balas {"error":"bukan bukti transaksi"}`;
- 
+
 /* ---------- Penyedia AI ---------- */
- 
+
 class UpstreamError extends Error {
   constructor(status, message, retryable) {
     super(message);
@@ -67,7 +73,7 @@ class UpstreamError extends Error {
     this.retryable = !!retryable;
   }
 }
- 
+
 async function askAnthropic(image, mediaType) {
   let r;
   try {
@@ -109,8 +115,8 @@ async function askAnthropic(image, mediaType) {
     .map((b) => b.text)
     .join('');
 }
- 
-async function geminiOnce(model, image, mediaType, timeoutMs) {
+
+async function geminiOnce(model, image, mediaType, timeoutMs, thinking) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   let r;
   try {
@@ -130,7 +136,10 @@ async function geminiOnce(model, image, mediaType, timeoutMs) {
             ],
           },
         ],
-        generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+        generationConfig: {
+          responseMimeType: 'application/json',
+          ...(thinking ? { thinkingConfig: { thinkingLevel: thinking } } : {}),
+        },
       }),
     });
   } catch (err) {
@@ -149,7 +158,9 @@ async function geminiOnce(model, image, mediaType, timeoutMs) {
       throw new UpstreamError(502, `Model Gemini "${model}" tidak ditemukan. Ganti GEMINI_MODEL di Environment Variables Vercel.`, true);
     }
     if (r.status === 400 || r.status === 401 || r.status === 403) {
-      throw new UpstreamError(502, `Permintaan ke Gemini ditolak (${r.status}). Periksa GEMINI_API_KEY dan GEMINI_MODEL.`, false);
+      const e = new UpstreamError(502, `Permintaan ke Gemini ditolak (${r.status}). Periksa GEMINI_API_KEY dan GEMINI_MODEL.`, false);
+      e.badRequest = r.status === 400;
+      throw e;
     }
     throw new UpstreamError(502, `Server Gemini sedang sibuk (error ${r.status}). Coba lagi sebentar.`, true);
   }
@@ -166,17 +177,26 @@ async function geminiOnce(model, image, mediaType, timeoutMs) {
   }
   return text;
 }
- 
-// Coba model utama, lalu model cadangan jika gagal karena sibuk / kena batas / tidak ditemukan.
-async function askGemini(image, mediaType) {
-  const models = [...new Set([GEMINI_MODEL, ...GEMINI_FALLBACKS])];
+
+// Coba model berurutan sesuai daftar; lanjut ke model berikutnya jika gagal karena
+// sibuk / kena batas / tidak ditemukan.
+async function askGemini(image, mediaType, models) {
+  const thinking = GEMINI_THINKING === 'off' ? null : GEMINI_THINKING;
   const started = Date.now();
   let lastErr;
   for (const model of models) {
     const remaining = TOTAL_BUDGET_MS - (Date.now() - started);
     if (remaining < 3000) break;
     try {
-      return await geminiOnce(model, image, mediaType, Math.min(12000, remaining));
+      try {
+        return await geminiOnce(model, image, mediaType, Math.min(12000, remaining), thinking);
+      } catch (err) {
+        // Model tidak mendukung pengaturan thinking? Ulangi tanpa pengaturan itu.
+        if (!(err && err.badRequest && thinking)) throw err;
+        const left = TOTAL_BUDGET_MS - (Date.now() - started);
+        if (left < 3000) throw err;
+        return await geminiOnce(model, image, mediaType, Math.min(12000, left), null);
+      }
     } catch (err) {
       lastErr = err;
       if (!(err instanceof UpstreamError) || !err.retryable) throw err;
@@ -184,15 +204,15 @@ async function askGemini(image, mediaType) {
   }
   throw lastErr || new UpstreamError(502, 'Gagal menghubungi Gemini.', false);
 }
- 
+
 /* ---------- Pembantu ---------- */
- 
+
 function safeEqual(a, b) {
   const ha = crypto.createHash('sha256').update(String(a)).digest();
   const hb = crypto.createHash('sha256').update(String(b)).digest();
   return crypto.timingSafeEqual(ha, hb);
 }
- 
+
 // Menerima angka atau teks seperti "460.000,00", "Rp 50.000", "460000.00".
 function toNominal(v) {
   if (typeof v === 'number') return Math.round(v);
@@ -202,11 +222,11 @@ function toNominal(v) {
   const digits = s.replace(/\D/g, '');
   return digits ? parseInt(digits, 10) : 0;
 }
- 
+
 function clean(v) {
   return String(v == null ? '' : v).trim();
 }
- 
+
 // Hasil: "20 Des 2026, 00:18" (detik dibuang). Kosong jika tanggal/jam tidak valid.
 function formatWaktu(tanggal, jam) {
   const d = clean(tanggal).match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -216,34 +236,66 @@ function formatWaktu(tanggal, jam) {
   if (month < 1 || month > 12) return '';
   return `${d[3]} ${MONTHS[month - 1]} ${d[1]}, ${t[1].padStart(2, '0')}:${t[2]}`;
 }
- 
+
+// Ubah teks balasan AI menjadi objek; null jika bukan objek JSON yang valid.
+function parseModelJson(text) {
+  const m = String(text || '').match(/\{[\s\S]*\}/);
+  try {
+    const p = JSON.parse(m ? m[0] : text);
+    if (p && typeof p === 'object' && !Array.isArray(p)) return p;
+  } catch (err) {
+    /* abaikan */
+  }
+  return null;
+}
+
+function toFields(parsed) {
+  return {
+    merchant: clean(parsed.merchant),
+    acquirer: clean(parsed.acquirer),
+    nominal: toNominal(parsed.nominal),
+    sn_noref: clean(parsed.sn_noref).replace(/\s+/g, ''),
+    terminal_id: clean(parsed.terminal_id).replace(/\s+/g, ''),
+    waktu: formatWaktu(parsed.tanggal, parsed.jam),
+  };
+}
+
+// Bandingkan dua pembacaan; kembalikan daftar field yang berbeda beserta kedua nilainya.
+function diffFields(a, b) {
+  const norm = (v) => String(v).replace(/\s+/g, ' ').trim().toLowerCase();
+  const keys = ['merchant', 'acquirer', 'nominal', 'sn_noref', 'terminal_id', 'waktu'];
+  return keys
+    .filter((k) => norm(a[k]) !== norm(b[k]))
+    .map((k) => ({ label: LABELS[k], a: a[k], b: b[k] }));
+}
+
 /* ---------- Handler ---------- */
- 
+
 async function handle(req, res) {
   res.setHeader('Cache-Control', 'no-store');
- 
+
   const { ADMIN_PASSWORD, ANTHROPIC_API_KEY, GEMINI_API_KEY, AI_PROVIDER, EXPECTED_MERCHANT } = process.env;
- 
+
   // Pilih penyedia: AI_PROVIDER ("gemini" / "anthropic"), atau otomatis sesuai key yang terisi.
   const provider = clean(AI_PROVIDER || (GEMINI_API_KEY ? 'gemini' : 'anthropic')).toLowerCase();
   const keyName = provider === 'gemini' ? 'GEMINI_API_KEY' : 'ANTHROPIC_API_KEY';
   const hasKey = provider === 'gemini' ? GEMINI_API_KEY : ANTHROPIC_API_KEY;
- 
+
   if (!ADMIN_PASSWORD || !hasKey) {
     return res.status(500).json({
       error: `Server belum dikonfigurasi: isi ADMIN_PASSWORD dan ${keyName} di Environment Variables Vercel.`,
     });
   }
- 
+
   // Proteksi sederhana supaya API key tidak bisa dipakai orang lain.
   if (!safeEqual(req.headers['x-admin-password'] || '', ADMIN_PASSWORD)) {
     await new Promise((r) => setTimeout(r, 600)); // perlambat tebak-tebakan password
     return res.status(401).json({ error: 'Password salah.' });
   }
- 
+
   if (req.method === 'GET') return res.status(200).json({ ok: true });
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed.' });
- 
+
   const { image, mediaType } = req.body || {};
   if (typeof image !== 'string' || !image) {
     return res.status(400).json({ error: 'Gambar tidak ditemukan.' });
@@ -254,62 +306,91 @@ async function handle(req, res) {
   if (image.length > MAX_BASE64_LENGTH) {
     return res.status(413).json({ error: 'Gambar terlalu besar.' });
   }
- 
-  let text;
-  try {
-    text = provider === 'gemini' ? await askGemini(image, mediaType) : await askAnthropic(image, mediaType);
-  } catch (err) {
-    if (err instanceof UpstreamError) return res.status(err.status).json({ error: err.message });
-    console.error('Kesalahan tak terduga', err && err.message);
-    return res.status(502).json({ error: 'Terjadi kesalahan saat membaca gambar.' });
+
+  // Jalankan pembacaan: Gemini = dua pembacaan paralel dengan model berbeda, Claude = satu.
+  let jobs;
+  if (provider === 'gemini') {
+    const models = [...new Set([GEMINI_MODEL, ...GEMINI_FALLBACKS])];
+    jobs = [askGemini(image, mediaType, models)];
+    if (GEMINI_VERIFY && models.length >= 2) {
+      jobs.push(askGemini(image, mediaType, [models[1], models[0], ...models.slice(2)]));
+    }
+  } else {
+    jobs = [askAnthropic(image, mediaType)];
   }
- 
-  const match = text.match(/\{[\s\S]*\}/);
-  let parsed;
-  try {
-    parsed = JSON.parse(match ? match[0] : text);
-  } catch (err) {
+  const settled = await Promise.allSettled(jobs);
+
+  const reads = []; // pembacaan yang valid
+  let notReceipt = 0;
+  let unparsable = 0;
+  let firstError = null;
+  for (const s of settled) {
+    if (s.status === 'rejected') {
+      if (!firstError) firstError = s.reason;
+      continue;
+    }
+    const parsed = parseModelJson(s.value);
+    if (!parsed) unparsable += 1;
+    else if (parsed.error) notReceipt += 1;
+    else reads.push({ parsed, data: toFields(parsed) });
+  }
+
+  if (!reads.length) {
+    if (notReceipt) return res.status(422).json({ error: 'Gambar ini sepertinya bukan bukti transaksi.' });
+    if (firstError instanceof UpstreamError) return res.status(firstError.status).json({ error: firstError.message });
+    if (firstError) {
+      console.error('Kesalahan tak terduga', firstError && firstError.message);
+      return res.status(502).json({ error: 'Terjadi kesalahan saat membaca gambar.' });
+    }
     return res.status(502).json({ error: 'Hasil baca tidak bisa diproses, coba paste ulang.' });
   }
- 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return res.status(502).json({ error: 'Hasil baca tidak bisa diproses, coba paste ulang.' });
-  }
- 
-  if (parsed.error) {
-    return res.status(422).json({ error: 'Gambar ini sepertinya bukan bukti transaksi.' });
-  }
- 
-  const data = {
-    merchant: clean(parsed.merchant),
-    acquirer: clean(parsed.acquirer),
-    nominal: toNominal(parsed.nominal),
-    sn_noref: clean(parsed.sn_noref).replace(/\s+/g, ''),
-    terminal_id: clean(parsed.terminal_id).replace(/\s+/g, ''),
-    waktu: formatWaktu(parsed.tanggal, parsed.jam),
-  };
- 
+
+  const primary = reads[0];
+  const data = primary.data;
   const warnings = [];
+
   if (!data.nominal) warnings.push('Nominal tidak terbaca.');
   if (!data.sn_noref) warnings.push('SN / Noref tidak terbaca atau tidak ada di resi ini.');
+
   if (!data.waktu) warnings.push('Waktu transaksi tidak terbaca.');
- 
+
+  // Verifikasi silang antar pembacaan.
+  const expectedReads = jobs.length;
+  let verification = 'tunggal';
+  if (reads.length >= 2) {
+    const diffs = diffFields(reads[0].data, reads[1].data);
+    if (diffs.length) {
+      verification = 'berbeda';
+      diffs.forEach((d) =>
+        warnings.push(`Dua pembacaan AI berbeda pada ${d.label}: "${d.a}" dan "${d.b}". Cek manual dengan gambar.`)
+      );
+    } else {
+      verification = 'cocok';
+    }
+  } else if (expectedReads >= 2) {
+    warnings.push('Hanya satu pembacaan AI yang berhasil, hasil belum diverifikasi silang. Cek manual dengan gambar.');
+  }
+  if (notReceipt && reads.length) {
+    warnings.push('Salah satu pembacaan AI menilai gambar ini bukan bukti transaksi. Cek manual.');
+  }
+
   // Field yang ditandai ragu oleh AI (gambar buram / resolusi rendah).
-  const unsure = new Set(
-    (Array.isArray(parsed.ragu) ? parsed.ragu : []).map((f) => LABELS[f]).filter(Boolean)
+  const unsure = new Set();
+  reads.forEach((r) =>
+    (Array.isArray(r.parsed.ragu) ? r.parsed.ragu : []).forEach((f) => LABELS[f] && unsure.add(LABELS[f]))
   );
   unsure.forEach((label) => warnings.push(`${label} kurang jelas, cek ulang manual.`));
- 
+
   if (
     EXPECTED_MERCHANT &&
     !data.merchant.toLowerCase().includes(EXPECTED_MERCHANT.toLowerCase())
   ) {
     warnings.push(`Merchant "${data.merchant}" tidak sama dengan "${EXPECTED_MERCHANT}".`);
   }
- 
-  return res.status(200).json({ ...data, warnings });
+
+  return res.status(200).json({ ...data, warnings, verification });
 }
- 
+
 // Pembungkus: kegagalan apa pun tetap dibalas sebagai JSON dengan alasan yang terbaca.
 module.exports = async function handler(req, res) {
   try {
@@ -321,4 +402,3 @@ module.exports = async function handler(req, res) {
     }
   }
 };
- 
