@@ -253,7 +253,7 @@
       <small>Seret gambar ke area ini atau klik untuk memilih file</small>
       <span class="shortcut"><b>Ctrl + V</b> untuk paste screenshot</span>
     </div>
-    <input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden>
+    <input type="file" id="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
     <img id="preview" alt="Pratinjau resi">
     <p id="status" class="status" role="status" aria-live="polite"></p>
   </section>
@@ -317,6 +317,9 @@ const $ = (id) => document.getElementById(id);
 let password = sessionStorage.getItem('rr_pw') || '';
 let result = null;
 let busy = false;
+const MAX_IMAGES = 2;
+let pieces = [];       // file gambar asli (maksimal 2)
+let controller = null; // membatalkan pembacaan lama saat gambar ke-2 masuk
 
 /* ---------- Theme ---------- */
 function setTheme(theme) {
@@ -339,11 +342,12 @@ $('themeToggle').addEventListener('click', toggleTheme);
 $('loginThemeToggle').addEventListener('click', toggleTheme);
 
 /* ---------- API ---------- */
-async function api(method, body) {
+async function api(method, body, signal) {
   const res = await fetch('/api/read-receipt', {
     method,
     headers: { 'x-admin-password': password, ...(body ? { 'content-type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
+    signal,
   });
   let data = {};
   try { data = await res.json(); } catch (e) {}
@@ -412,21 +416,64 @@ function setStatus(msg, kind) {
     s.prepend(spinner);
   }
 }
-async function handleImage(file) {
-  if (busy || !file) return;
-  if (!file.type || !file.type.startsWith('image/')) {
+// Gabungkan 2 screenshot menjadi 1 gambar berdampingan (kiri ke kanan, dipisah garis abu-abu).
+async function combine(files) {
+  if (files.length === 1) return shrink(files[0]);
+  const bmps = await Promise.all(files.map((f) => createImageBitmap(f)));
+  const H = Math.max(...bmps.map((b) => b.height));
+  const GAP = 24;
+  const widths = bmps.map((b) => Math.round((b.width * H) / b.height));
+  const W = widths.reduce((a, b) => a + b, 0) + GAP * (bmps.length - 1);
+  const scale = Math.min(1, 2400 / Math.max(W, H));
+  const c = document.createElement('canvas');
+  c.width = Math.round(W * scale);
+  c.height = Math.round(H * scale);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#9aa0a6';
+  ctx.fillRect(0, 0, c.width, c.height);
+  let x = 0;
+  bmps.forEach((b, i) => {
+    const h = Math.round((b.height * widths[i] / b.width) * scale);
+    ctx.drawImage(b, Math.round(x * scale), 0, Math.round(widths[i] * scale), h);
+    x += widths[i] + GAP;
+    if (b.close) b.close();
+  });
+  return c.toDataURL('image/jpeg', 0.9);
+}
+
+async function handleImages(files) {
+  files = [...files];
+  if (!files.length) return;
+  const list = files.filter((f) => f.type && f.type.startsWith('image/'));
+  if (!list.length) {
     setStatus('Pilih file gambar yang valid.', 'err');
     return;
   }
+  const room = MAX_IMAGES - pieces.length;
+  if (room <= 0) {
+    setStatus('Maksimal ' + MAX_IMAGES + ' gambar. Tekan "Hapus & ulangi" untuk mulai lagi.', 'err');
+    return;
+  }
+  pieces.push(...list.slice(0, room));
+  await readPieces();
+}
+
+// Baca SEMUA gambar yang sudah masuk sebagai satu resi.
+async function readPieces() {
+  if (controller) controller.abort();
+  const ctl = new AbortController();
+  controller = ctl;
   busy = true;
   result = null;
   $('resultCard').hidden = true;
-  setStatus('Sedang membaca gambar…', 'loading');
+  setStatus(pieces.length > 1 ? 'Sedang membaca ' + pieces.length + ' gambar…' : 'Sedang membaca gambar…', 'loading');
   try {
-    const dataUrl = await shrink(file);
+    const dataUrl = await combine(pieces);
+    if (ctl.signal.aborted) return;
     $('preview').src = dataUrl;
     $('preview').style.display = 'block';
-    const r = await api('POST', { image: dataUrl.split(',')[1], mediaType: 'image/jpeg' });
+    const r = await api('POST', { image: dataUrl.split(',')[1], mediaType: 'image/jpeg' }, ctl.signal);
+    if (ctl.signal.aborted) return;
     if (r.status === 401) {
       sessionStorage.removeItem('rr_pw');
       password = '';
@@ -439,9 +486,10 @@ async function handleImage(file) {
     setStatus('Gambar berhasil diproses.', 'success');
     render();
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
     setStatus(err.message || 'Terjadi kesalahan.', 'err');
   } finally {
-    busy = false;
+    if (controller === ctl) busy = false;
   }
 }
 
@@ -509,6 +557,10 @@ $('copy').addEventListener('click', async () => {
   setTimeout(() => { button.innerHTML = original; }, 1500);
 });
 $('reset').addEventListener('click', () => {
+  if (controller) controller.abort();
+  controller = null;
+  pieces = [];
+  busy = false;
   result = null;
   $('orderId').value = '';
   $('preview').removeAttribute('src');
@@ -522,15 +574,15 @@ $('reset').addEventListener('click', () => {
 /* ---------- Input gambar: paste, drag-drop, pilih file ---------- */
 document.addEventListener('paste', (e) => {
   if ($('mainShell').hidden) return;
-  const file = [...(e.clipboardData ? e.clipboardData.files : [])].find((f) => f.type.startsWith('image/'));
-  if (file) { e.preventDefault(); handleImage(file); }
+  const files = [...(e.clipboardData ? e.clipboardData.files : [])].filter((f) => f.type.startsWith('image/'));
+  if (files.length) { e.preventDefault(); handleImages(files); }
 });
 const drop = $('drop');
 drop.addEventListener('click', () => $('file').click());
 drop.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); }
 });
-$('file').addEventListener('change', (e) => { handleImage(e.target.files[0]); e.target.value = ''; });
+$('file').addEventListener('change', (e) => { handleImages(e.target.files); e.target.value = ''; });
 ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => {
   e.preventDefault(); drop.classList.add('over');
 }));
@@ -538,8 +590,8 @@ $('file').addEventListener('change', (e) => { handleImage(e.target.files[0]); e.
   e.preventDefault(); drop.classList.remove('over');
 }));
 drop.addEventListener('drop', (e) => {
-  const file = [...e.dataTransfer.files].find((f) => f.type.startsWith('image/'));
-  if (file) handleImage(file);
+  const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/'));
+  if (files.length) handleImages(files);
 });
 </script>
 </body>
