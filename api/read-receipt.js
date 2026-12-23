@@ -62,6 +62,7 @@ Cara mengisi tiap field:
 Abaikan: status bar HP (jam, baterai, sinyal; jam di status bar BUKAN waktu transaksi), nama dan rekening pengirim ("Dari", "Customer PAN"), banner promo, tombol, dan iklan.
 Nomor yang terpotong ke baris kedua harus disambung tanpa spasi.
 Jika suatu field tidak terbaca, isi "" (untuk nominal isi 0). Jangan menebak.
+Gambar ini bisa berisi DUA screenshot dari resi yang SAMA, disusun berdampingan dari kiri ke kanan dan dipisah garis abu-abu (resi yang panjang sering terpotong jadi dua screenshot). Gabungkan informasi dari keduanya: misalnya nominal ada di screenshot kiri dan tanggal di screenshot kanan. Jika kedua sisi jelas menunjukkan transaksi yang berbeda, balas {"error":"transaksi berbeda"}.
 Jika gambar BUKAN bukti transaksi, balas {"error":"bukan bukti transaksi"}`;
 
 /* ---------- Penyedia AI ---------- */
@@ -322,6 +323,7 @@ async function handle(req, res) {
 
   const reads = []; // pembacaan yang valid
   let notReceipt = 0;
+  let differentTx = false;
   let unparsable = 0;
   let firstError = null;
   for (const s of settled) {
@@ -331,12 +333,21 @@ async function handle(req, res) {
     }
     const parsed = parseModelJson(s.value);
     if (!parsed) unparsable += 1;
-    else if (parsed.error) notReceipt += 1;
+    else if (parsed.error) {
+      notReceipt += 1;
+      if (/berbeda/i.test(String(parsed.error))) differentTx = true;
+    }
     else reads.push({ parsed, data: toFields(parsed) });
   }
 
   if (!reads.length) {
-    if (notReceipt) return res.status(422).json({ error: 'Gambar ini sepertinya bukan bukti transaksi.' });
+    if (notReceipt) {
+      return res.status(422).json({
+        error: differentTx
+          ? 'Kedua gambar sepertinya berasal dari transaksi yang berbeda.'
+          : 'Gambar ini sepertinya bukan bukti transaksi.',
+      });
+    }
     if (firstError instanceof UpstreamError) return res.status(firstError.status).json({ error: firstError.message });
     if (firstError) {
       console.error('Kesalahan tak terduga', firstError && firstError.message);
