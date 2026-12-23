@@ -43,4 +43,4 @@ Mendukung format resi SeaBank, BCA, GoPay, dan format lain yang mirip.
 ## Catatan
 
 - Halaman dilindungi `ADMIN_PASSWORD`; tanpa itu orang lain bisa memakai API key kamu.
-- Resi bisa diedit/dipalsukan. Cocokkan nominal dan waktu dengan mutasi/notifikasi pembayaran asli sebelum mengirim voucher.  
+- Resi bisa diedit/dipalsukan. Cocokkan nominal dan waktu dengan mutasi/notifikasi pembayaran asli sebelum mengirim voucher.     
