@@ -71,6 +71,7 @@ async function askAnthropic(image, mediaType) {
         'x-api-key': process.env.ANTHROPIC_API_KEY,
         'anthropic-version': '2023-06-01',
       },
+      signal: AbortSignal.timeout(25000),
       body: JSON.stringify({
         model: ANTHROPIC_MODEL,
         max_tokens: 600,
@@ -86,7 +87,10 @@ async function askAnthropic(image, mediaType) {
       }),
     });
   } catch (err) {
-    throw new UpstreamError(502, 'Tidak bisa menghubungi layanan AI.');
+    throw new UpstreamError(
+      504,
+      err && err.name === 'TimeoutError' ? 'AI terlalu lama merespons, coba lagi.' : 'Tidak bisa menghubungi layanan AI.'
+    );
   }
   if (!r.ok) {
     console.error('Anthropic API status', r.status); // tanpa isi gambar
@@ -109,6 +113,7 @@ async function askGemini(image, mediaType) {
         'content-type': 'application/json',
         'x-goog-api-key': process.env.GEMINI_API_KEY,
       },
+      signal: AbortSignal.timeout(25000),
       body: JSON.stringify({
         contents: [
           {
@@ -122,7 +127,10 @@ async function askGemini(image, mediaType) {
       }),
     });
   } catch (err) {
-    throw new UpstreamError(502, 'Tidak bisa menghubungi layanan AI.');
+    throw new UpstreamError(
+      504,
+      err && err.name === 'TimeoutError' ? 'AI terlalu lama merespons, coba lagi.' : 'Tidak bisa menghubungi layanan AI.'
+    );
   }
   if (!r.ok) {
     console.error('Gemini API status', r.status); // tanpa isi gambar
@@ -138,11 +146,17 @@ async function askGemini(image, mediaType) {
     throw new UpstreamError(502, `Gagal membaca gambar (error AI ${r.status}).`);
   }
   const out = await r.json();
-  const parts = (out.candidates && out.candidates[0] && out.candidates[0].content && out.candidates[0].content.parts) || [];
-  return parts
+  const cand = (out.candidates && out.candidates[0]) || {};
+  const parts = (cand.content && cand.content.parts) || [];
+  const text = parts
     .filter((p) => typeof p.text === 'string' && !p.thought)
     .map((p) => p.text)
     .join('');
+  if (!text) {
+    const reason = (out.promptFeedback && out.promptFeedback.blockReason) || cand.finishReason || 'kosong';
+    throw new UpstreamError(502, `Gemini tidak mengembalikan hasil (${reason}). Coba paste ulang.`);
+  }
+  return text;
 }
 
 /* ---------- Pembantu ---------- */
@@ -179,7 +193,7 @@ function formatWaktu(tanggal, jam) {
 
 /* ---------- Handler ---------- */
 
-module.exports = async function handler(req, res) {
+async function handle(req, res) {
   res.setHeader('Cache-Control', 'no-store');
 
   const { ADMIN_PASSWORD, ANTHROPIC_API_KEY, GEMINI_API_KEY, AI_PROVIDER, EXPECTED_MERCHANT } = process.env;
@@ -232,6 +246,10 @@ module.exports = async function handler(req, res) {
     return res.status(502).json({ error: 'Hasil baca tidak bisa diproses, coba paste ulang.' });
   }
 
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return res.status(502).json({ error: 'Hasil baca tidak bisa diproses, coba paste ulang.' });
+  }
+
   if (parsed.error) {
     return res.status(422).json({ error: 'Gambar ini sepertinya bukan bukti transaksi.' });
   }
@@ -264,4 +282,16 @@ module.exports = async function handler(req, res) {
   }
 
   return res.status(200).json({ ...data, warnings });
+}
+
+// Pembungkus: kegagalan apa pun tetap dibalas sebagai JSON dengan alasan yang terbaca.
+module.exports = async function handler(req, res) {
+  try {
+    return await handle(req, res);
+  } catch (err) {
+    console.error('Kesalahan handler', err && err.stack ? err.stack : err);
+    if (!res.headersSent) {
+      return res.status(500).json({ error: `Kesalahan server: ${(err && err.message) || 'tidak diketahui'}` });
+    }
+  }
 };
