@@ -190,13 +190,13 @@ async function askGemini(image, mediaType, models) {
     if (remaining < 3000) break;
     try {
       try {
-        return await geminiOnce(model, image, mediaType, Math.min(12000, remaining), thinking);
+        return await geminiOnce(model, image, mediaType, Math.min(7000, remaining), thinking);
       } catch (err) {
         // Model tidak mendukung pengaturan thinking? Ulangi tanpa pengaturan itu.
         if (!(err && err.badRequest && thinking)) throw err;
         const left = TOTAL_BUDGET_MS - (Date.now() - started);
         if (left < 3000) throw err;
-        return await geminiOnce(model, image, mediaType, Math.min(12000, left), null);
+        return await geminiOnce(model, image, mediaType, Math.min(7000, left), null);
       }
     } catch (err) {
       lastErr = err;
