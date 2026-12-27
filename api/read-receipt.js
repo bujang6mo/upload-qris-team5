@@ -11,7 +11,7 @@ const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
 // Jika model ini tidak ditemukan, ganti lewat Environment Variable GEMINI_MODEL
 // (lihat nama model terbaru di https://ai.google.dev/gemini-api/docs/models).
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 // Model cadangan sekaligus model pembanding untuk pembacaan kedua.
 const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3.5-flash-lite')
   .split(',')
