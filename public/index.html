@@ -396,7 +396,7 @@ if (password) {
 // Perkecil gambar supaya request kecil dan cepat (resi tetap terbaca jelas).
 async function shrink(file) {
   const bmp = await createImageBitmap(file);
-  const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+  const scale = Math.min(1, 1024 / Math.max(bmp.width, bmp.height));
   const c = document.createElement('canvas');
   c.width = Math.round(bmp.width * scale);
   c.height = Math.round(bmp.height * scale);
@@ -405,7 +405,7 @@ async function shrink(file) {
   ctx.fillRect(0, 0, c.width, c.height);
   ctx.drawImage(bmp, 0, 0, c.width, c.height);
   if (bmp.close) bmp.close();
-  return c.toDataURL('image/jpeg', 0.9);
+  return c.toDataURL('image/jpeg', 0.8);
 }
 function setStatus(msg, kind) {
   const s = $('status');
@@ -425,7 +425,7 @@ async function combine(files) {
   const GAP = 24;
   const widths = bmps.map((b) => Math.round((b.width * H) / b.height));
   const W = widths.reduce((a, b) => a + b, 0) + GAP * (bmps.length - 1);
-  const scale = Math.min(1, 2400 / Math.max(W, H));
+  const scale = Math.min(1, 1600 / Math.max(W, H));
   const c = document.createElement('canvas');
   c.width = Math.round(W * scale);
   c.height = Math.round(H * scale);
@@ -439,7 +439,7 @@ async function combine(files) {
     x += widths[i] + GAP;
     if (b.close) b.close();
   });
-  return c.toDataURL('image/jpeg', 0.9);
+  return c.toDataURL('image/jpeg', 0.8);
 }
 
 async function handleImages(files) {
