@@ -394,10 +394,9 @@ if (password) {
 
 /* ---------- Gambar ---------- */
 // Perkecil gambar supaya request kecil dan cepat (resi tetap terbaca jelas).
-// Perkecil gambar supaya request lebih ringan dan cepat (tulisan resi tetap jelas).
 async function shrink(file) {
   const bmp = await createImageBitmap(file);
-  const scale = Math.min(1, 1400 / Math.max(bmp.width, bmp.height));
+  const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
   const c = document.createElement('canvas');
   c.width = Math.round(bmp.width * scale);
   c.height = Math.round(bmp.height * scale);
@@ -406,9 +405,18 @@ async function shrink(file) {
   ctx.fillRect(0, 0, c.width, c.height);
   ctx.drawImage(bmp, 0, 0, c.width, c.height);
   if (bmp.close) bmp.close();
-  return c.toDataURL('image/jpeg', 0.78);
+  return c.toDataURL('image/jpeg', 0.9);
 }
-
+function setStatus(msg, kind) {
+  const s = $('status');
+  s.textContent = msg;
+  s.className = 'status' + (kind ? ' ' + kind : '');
+  if (kind === 'loading') {
+    const spinner = document.createElement('span');
+    spinner.className = 'spinner';
+    s.prepend(spinner);
+  }
+}
 // Gabungkan 2 screenshot menjadi 1 gambar berdampingan (kiri ke kanan, dipisah garis abu-abu).
 async function combine(files) {
   if (files.length === 1) return shrink(files[0]);
@@ -417,7 +425,7 @@ async function combine(files) {
   const GAP = 24;
   const widths = bmps.map((b) => Math.round((b.width * H) / b.height));
   const W = widths.reduce((a, b) => a + b, 0) + GAP * (bmps.length - 1);
-  const scale = Math.min(1, 1800 / Math.max(W, H));
+  const scale = Math.min(1, 2400 / Math.max(W, H));
   const c = document.createElement('canvas');
   c.width = Math.round(W * scale);
   c.height = Math.round(H * scale);
@@ -431,7 +439,7 @@ async function combine(files) {
     x += widths[i] + GAP;
     if (b.close) b.close();
   });
-  return c.toDataURL('image/jpeg', 0.78);
+  return c.toDataURL('image/jpeg', 0.9);
 }
 
 async function handleImages(files) {
